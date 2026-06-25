@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# doc-new — create a new entry in the Embedded Linux Journal from a template,
+# with the reproducibility metadata pre-filled.
+#
+# Usage:
+#   doc-new lab    "Title or slug"
+#   doc-new lesson "Title or slug"
+#   doc-new note   "Title or slug"
+#
+# Optional config (environment variables):
+#   JOURNAL_DIR    repo root (default: auto-detected from the current dir)
+#   BOARD_HOST     SSH host of the board to read its kernel automatically
+#                  (e.g. debian@192.168.100.215; needs an SSH key, not password)
+#   BOARD_NAME     board name                     (default: BeaglePlay)
+#   YOCTO_RELEASE  Yocto release in use           (default: Scarthgap 5.0)
+#   CC             toolchain to record            (default: gcc)
+#   EDITOR         editor to open                 (default: nvim)
+#
+# Dependencies: bash, iconv (both present on Debian by default).
+
+set -euo pipefail
+
+# Find the repo root by walking up from the current directory.
+find_journal_root() {
+    local d="$PWD"
+    while [[ "$d" != "/" ]]; do
+        [[ -f "$d/source/conf.py" ]] && { printf '%s\n' "$d"; return 0; }
+        d="$(dirname "$d")"
+    done
+    return 1
+}
+
+# Resolution order: explicit env var > auto-detect from cwd > legacy default.
+if [[ -z "${JOURNAL_DIR:-}" ]]; then
+    JOURNAL_DIR="$(find_journal_root || echo "$HOME/Documentos/embedded-linux-journal")"
+fi
+
+SOURCE_DIR="$JOURNAL_DIR/source"
+TPL_DIR="$JOURNAL_DIR/templates"
+BOARD_NAME="${BOARD_NAME:-BeaglePlay}"
+YOCTO_RELEASE="${YOCTO_RELEASE:-Scarthgap 5.0}"
+EDITOR_BIN="${EDITOR:-nvim}"
+
+die() { printf 'doc-new: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-0}"
+}
+
+slugify() {
+    printf '%s' "$1" \
+        | iconv -t ascii//TRANSLIT 2>/dev/null \
+        | tr '[:upper:]' '[:lower:]' \
+        | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'
+}
+
+# Substitute the ${...} tokens of a template using only bash.
+render() {
+    local template="$1" line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line//\$\{TITLE\}/$TITLE}"
+        line="${line//\$\{DATE\}/$DATE}"
+        line="${line//\$\{BOARD\}/$BOARD}"
+        line="${line//\$\{KERNEL\}/$KERNEL}"
+        line="${line//\$\{YOCTO\}/$YOCTO}"
+        line="${line//\$\{GCC\}/$GCC}"
+        line="${line//\$\{HOST_KERNEL\}/$HOST_KERNEL}"
+        printf '%s\n' "$line"
+    done < "$template"
+}
+
+# Return the next order number (NN) for labs/lessons.
+next_num() {
+    local dir="$1" max=0 base n
+    shopt -s nullglob
+    for f in "$dir"/[0-9][0-9]-*.md; do
+        base="$(basename "$f")"; n="${base%%-*}"; n=$((10#$n))
+        (( n > max )) && max=$n
+    done
+    printf '%02d' $((max + 1))
+}
+
+# --- arguments ---------------------------------------------------------------
+[[ $# -ge 1 ]] || usage 1
+case "$1" in
+    -h|--help) usage 0 ;;
+esac
+[[ $# -ge 2 ]] || die "missing title. Try: doc-new $1 \"My title\""
+
+kind="$1"; shift
+title="$*"
+slug="$(slugify "$title")"
+[[ -n "$slug" ]] || die "the title does not produce a valid slug"
+
+case "$kind" in
+    lab)     section="labs"    ; tpl="$TPL_DIR/lab.md"    ; numbered=1 ;;
+    lesson)  section="lessons" ; tpl="$TPL_DIR/lesson.md" ; numbered=1 ;;
+    note)    section="notes"   ; tpl="$TPL_DIR/note.md"   ; numbered=0 ;;
+    *)       die "unknown type: '$kind' (use lab | lesson | note)" ;;
+esac
+
+[[ -f "$tpl" ]] || die "template not found: $tpl"
+dest_dir="$SOURCE_DIR/$section"
+mkdir -p "$dest_dir"
+
+if (( numbered )); then
+    fname="$(next_num "$dest_dir")-$slug.md"
+else
+    fname="$(date +%Y-%m-%d)-$slug.md"   # notes: chronological prefix
+fi
+dest="$dest_dir/$fname"
+[[ -e "$dest" ]] && die "already exists: $dest"
+
+# --- reproducibility metadata ------------------------------------------------
+TITLE="$title"
+DATE="$(date -I)"
+BOARD="$BOARD_NAME"
+YOCTO="$YOCTO_RELEASE"
+HOST_KERNEL="$(uname -sr)"
+
+cc_bin="${CC:-gcc}"
+GCC="$("$cc_bin" --version 2>/dev/null | head -n1 || echo '<toolchain: fill in>')"
+
+# Read the board's kernel over SSH if BOARD_HOST is set and reachable.
+KERNEL="<fill in: uname -r on the board>"
+if [[ -n "${BOARD_HOST:-}" ]]; then
+    if probe="$(ssh -o BatchMode=yes -o ConnectTimeout=3 "$BOARD_HOST" 'uname -r' 2>/dev/null)"; then
+        KERNEL="$probe"
+        printf 'doc-new: board kernel detected: %s\n' "$KERNEL" >&2
+    else
+        printf 'doc-new: board not reachable (%s), leaving placeholder\n' "$BOARD_HOST" >&2
+    fi
+fi
+
+# --- generate the file -------------------------------------------------------
+render "$tpl" > "$dest"
+
+printf 'doc-new: created %s\n' "${dest#$JOURNAL_DIR/}" >&2
+printf 'doc-new: the glob toctree will include it automatically on build.\n' >&2
+
+if [[ -t 1 ]]; then
+    exec "$EDITOR_BIN" "$dest"
+else
+    printf '%s\n' "$dest"
+fi
